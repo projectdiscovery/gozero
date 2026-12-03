@@ -1,9 +1,11 @@
 package gozero
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/projectdiscovery/gozero/cmdexec"
 	"github.com/projectdiscovery/gozero/confine"
@@ -132,6 +134,12 @@ func (g *Gozero) buildSpec(src, input *Source, args ...string) (confine.Spec, er
 	}, nil
 }
 
+// EvalWithVirtualEnv evaluates the source code in a virtual environment and
+// returns the output. As in Eval, the engine gets Options.Args before the
+// source path and args after it, input is the standard input, and the
+// variables of src and input are environment variables. A source that starts
+// with a shebang runs directly, without the engine and Options.Args.
+//
 // EvalWithVirtualEnv evaluates the source code in a one-off confinement backend
 // described by policy, independently of the executor's own Options.Sandbox
 // setting. Use it to pick a backend per call (e.g. force Docker) without
@@ -152,5 +160,41 @@ func (g *Gozero) EvalWithVirtualEnv(ctx context.Context, policy *confine.Policy,
 	if err != nil {
 		return nil, err
 	}
+	// A source with a shebang runs directly, without the engine and
+	// Options.Args: its interpreter line selects the program, as the kernel
+	// would when executing the file.
+	if interpreter := shebangInterpreter(spec.ScriptData); len(interpreter) > 0 {
+		command := make([]string, 0, len(interpreter)+len(args)+1)
+		command = append(command, interpreter...)
+		command = append(command, src.Filename)
+		command = append(command, args...)
+		spec.Command = command
+	}
 	return confiner.Run(ctx, spec)
+}
+
+// shebangInterpreter returns the interpreter and its optional argument from
+// the "#!" line of source, or nil if source has no shebang. As on Linux, the
+// text after the interpreter path is passed as a single argument.
+func shebangInterpreter(source []byte) []string {
+	if !bytes.HasPrefix(source, []byte("#!")) {
+		return nil
+	}
+	line := source[2:]
+	if i := bytes.IndexByte(line, '\n'); i >= 0 {
+		line = line[:i]
+	}
+	text := strings.TrimSpace(string(line))
+	if text == "" {
+		return nil
+	}
+	i := strings.IndexAny(text, " \t")
+	if i < 0 {
+		return []string{text}
+	}
+	interpreter := []string{text[:i]}
+	if arg := strings.TrimSpace(text[i:]); arg != "" {
+		interpreter = append(interpreter, arg)
+	}
+	return interpreter
 }
