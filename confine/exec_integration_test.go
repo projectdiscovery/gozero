@@ -308,7 +308,12 @@ func TestConfinedHidesUserTemp(t *testing.T) {
 	c := nativeOrSkip(t)
 	defer func() { _ = c.Close() }()
 
-	other := t.TempDir()
+	// Not t.TempDir(): its parent also holds the script's dir, and bwrap
+	// recreates the script's ancestors inside the private /tmp, so that
+	// parent is legitimately listable.
+	other, err := os.MkdirTemp(os.TempDir(), "gozero-other-run-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(other) })
 	canary := filepath.Join(other, "canary")
 	require.NoError(t, os.WriteFile(canary, []byte("TEMPSECRET"), 0o600))
 
@@ -345,7 +350,7 @@ func TestConfinedHidesUserTemp(t *testing.T) {
 		"CACHE":   canonicalPath(cacheCanary),
 		"SIBLING": canonicalPath(sibling),
 		"TMPROOT": canonicalPath(os.TempDir()),
-		"OTHER":   filepath.Base(filepath.Dir(other)),
+		"OTHER":   filepath.Base(other),
 	}})
 	require.NoError(t, err)
 	out := res.Stdout.String()
