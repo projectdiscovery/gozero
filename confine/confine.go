@@ -251,6 +251,11 @@ type Spec struct {
 	// ScriptData is the source content, used by backends (Docker) that copy the
 	// file in rather than binding the host path.
 	ScriptData []byte
+	// DirectExec makes the Docker confiner run the source file itself, so its
+	// #! line picks the interpreter, without Command's interpreter and its
+	// arguments. The arguments after ScriptPath are still passed. Native
+	// confiners ignore it.
+	DirectExec bool
 	// Env is the caller-supplied environment (e.g. template variables). It is
 	// merged on top of the policy's environment allow-list and validated.
 	Env map[string]string

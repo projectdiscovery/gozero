@@ -80,11 +80,7 @@ func (c *dockerConfiner) Run(ctx context.Context, spec Spec) (*types.Result, err
 	}
 	containerScript := path.Join(containerSourceDir, scriptName)
 
-	// The host's absolute interpreter path is meaningless inside the image, so
-	// reference it by base name (e.g. /usr/bin/python3 -> python3) and let the
-	// container's PATH resolve it.
-	interp := filepath.Base(spec.Command[0])
-	cmd := remapScript(spec.Command, spec.ScriptPath, containerScript, interp, true)
+	cmd := dockerCommand(spec, containerScript)
 
 	env := customEnv(spec.Env)
 	env["HOME"] = containerWorkDir
@@ -192,6 +188,26 @@ func (c *dockerConfiner) Run(ctx context.Context, spec Spec) (*types.Result, err
 		return res, fmt.Errorf("confine: confined command failed with exit status %d got: %v", status, res.Stderr.String())
 	}
 	return res, nil
+}
+
+// dockerCommand returns the container argv for spec. With DirectExec the
+// source file is executed itself (it is bound 0555 on the read-only mount), so
+// its #! line picks the interpreter and only the arguments after ScriptPath
+// are kept. Otherwise the host's absolute interpreter path, meaningless inside
+// the image, is referenced by base name (e.g. /usr/bin/python3 -> python3) and
+// resolved through the container's PATH.
+func dockerCommand(spec Spec, containerScript string) []string {
+	if spec.DirectExec {
+		cmd := []string{containerScript}
+		for i, v := range spec.Command {
+			if v == spec.ScriptPath {
+				cmd = append(cmd, spec.Command[i+1:]...)
+				break
+			}
+		}
+		return cmd
+	}
+	return remapScript(spec.Command, spec.ScriptPath, containerScript, filepath.Base(spec.Command[0]), true)
 }
 
 // collectLogs reads the container's multiplexed log stream and demultiplexes it

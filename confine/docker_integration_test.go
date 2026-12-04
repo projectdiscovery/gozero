@@ -139,3 +139,25 @@ func TestDockerSparsePolicyIsHardenedAtRuntime(t *testing.T) {
 	assert.Contains(t, out, "ROOTFS=ro", "rootfs must be read-only")
 	assert.Contains(t, out, "UID=65534 GID=65534", "must run as nobody, not the image's root user")
 }
+
+// TestDockerConfinedRunsShebangDirectly asserts that a DirectExec spec runs the
+// source through its #! line: the user arguments and stdin still reach it, and
+// the interpreter arguments from Command (here -e) are not applied.
+func TestDockerConfinedRunsShebangDirectly(t *testing.T) {
+	c := dockerOrSkip(t)
+	defer func() { _ = c.Close() }()
+
+	p, data := writeScript(t, "#!/bin/sh\n"+`echo "$# args: $*"; read line; echo "stdin: $line"; false; echo "no -e"`)
+	ctx, cancel := dockerCtx(t)
+	defer cancel()
+
+	res, err := c.Run(ctx, Spec{
+		Command:    []string{"/bin/sh", "-e", p, "hello", "two  words"},
+		ScriptPath: p,
+		ScriptData: data,
+		DirectExec: true,
+		Stdin:      strings.NewReader("from-stdin\n"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "2 args: hello two  words\nstdin: from-stdin\nno -e\n", res.Stdout.String())
+}

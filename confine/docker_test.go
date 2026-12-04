@@ -99,3 +99,21 @@ func TestRemapScript(t *testing.T) {
 	// Original argv is not mutated.
 	assert.Equal(t, "/host/tmp/abc.py", argv[1])
 }
+
+// TestDockerCommandShebang checks that DirectExec runs the source itself with
+// only the arguments after ScriptPath, while a normal spec keeps the
+// interpreter (by base name) and its arguments.
+func TestDockerCommandShebang(t *testing.T) {
+	p := "/host/dir/script.sh"
+	spec := Spec{
+		Command:    []string{"/bin/sh", "-e", p, "hello", "two  words"},
+		ScriptPath: p,
+	}
+	script := containerSourceDir + "/script.sh"
+
+	spec.DirectExec = true
+	assert.Equal(t, []string{"/gozero-src/script.sh", "hello", "two  words"}, dockerCommand(spec, script))
+
+	spec.DirectExec = false
+	assert.Equal(t, []string{"sh", "-e", "/gozero-src/script.sh", "hello", "two  words"}, dockerCommand(spec, script))
+}
