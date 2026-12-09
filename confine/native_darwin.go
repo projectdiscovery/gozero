@@ -13,8 +13,13 @@ import (
 )
 
 // newNativeConfiner returns a Seatbelt confiner when sandbox-exec is on PATH,
-// else nil so New fails closed.
+// else nil so New fails closed. Refuses to run when the caller is root
+// (euid 0), because sandbox-exec runs the payload as the calling uid.
 func newNativeConfiner(p Policy) Confiner {
+	if os.Geteuid() == 0 {
+		p.Logger.Debug("confine: seatbelt unavailable", "reason", "refusing native confinement as root")
+		return nil
+	}
 	bin, err := exec.LookPath("sandbox-exec")
 	if err != nil {
 		p.Logger.Debug("confine: seatbelt unavailable", "reason", "sandbox-exec not found on PATH")

@@ -12,12 +12,15 @@
 //   - One seam. Every backend implements the same Confiner and every execution
 //     path goes through Run, so there is no second, unconfined code path to
 //     forget about.
-//   - Deny by default. No network, all Linux capabilities dropped,
-//     no-new-privileges, read-only root filesystem, a hidden $HOME, private
-//     namespaces, a minimal scrubbed environment, non-root identity and
-//     CPU/memory/pids limits are all ON unless the policy explicitly relaxes
-//     them. Every relaxation is an opt-out field whose zero value is the
-//     hardened setting.
+//   - Deny by default. Every backend denies network access, hides $HOME, passes
+//     a minimal scrubbed environment and fails closed. Bubblewrap also uses
+//     private namespaces, drops all capabilities, sets no-new-privileges and
+//     mounts only an allowlist of system directories read-only. Docker also
+//     drops all capabilities, sets no-new-privileges, mounts a read-only root
+//     filesystem, applies CPU/memory/pids limits and runs as uid 65534. The
+//     native backends apply no resource limits, run as the calling user and
+//     refuse to run as root (euid 0). Every relaxation is an opt-out field
+//     whose zero value is the hardened setting.
 //   - Least authority for the payload. Source is delivered as bytes (a bind or a
 //     tar copy), never interpolated into a shell — so there is no heredoc/quote
 //     breakout and the declared interpreter is the only thing that runs it.
@@ -27,13 +30,13 @@
 // Backends:
 //
 //   - bubblewrap (Linux): transparent argv wrapper using user/mount/net/pid/…
-//     namespaces + capability drop; a read-only view of the host root with a
-//     single writable workspace bind.
+//     namespaces + capability drop; a read-only allowlist of system directories
+//     with a single writable workspace bind.
 //   - Seatbelt (macOS): sandbox-exec with an SBPL profile that denies writes
 //     outside the workspace/temp (and, optionally, all network).
 //   - Docker (any OS with a daemon): a hardened, single-shot container
 //     (--network none, --cap-drop ALL, no-new-privileges, --read-only, pids/cpu/
-//     memory limits, uid 65534) with the source in a read-only bind.
+//     memory limits, uid 65534) with the source copied into an ephemeral volume.
 package confine
 
 import (
@@ -88,7 +91,8 @@ type Policy struct {
 
 	// AllowNetwork, when false (default), denies the payload all network egress
 	// (empty net namespace / --network none / deny network*). Only loopback,
-	// if anything, remains.
+	// if anything, remains. On Linux, setting AllowNetwork shares the host
+	// network namespace, which also makes host abstract unix sockets reachable.
 	AllowNetwork bool
 
 	// Workspace is the writable root granted to the payload. When empty, an
@@ -154,6 +158,10 @@ type Policy struct {
 	// Timeout bounds a single execution. 0 means "inherit the ctx deadline only".
 	Timeout time.Duration
 
+	// MaxOutputBytes caps how many bytes are buffered from each container log
+	// stream (stdout and stderr) by the Docker backend. Default 10 MiB. <0 disables.
+	MaxOutputBytes int64
+
 	// Logger receives diagnostic events. Defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -167,10 +175,11 @@ type Policy struct {
 var defaultAllowedEnv = []string{"LANG", "LC_ALL", "TERM", "TZ"}
 
 const (
-	defaultPidsLimit   = int64(128)
-	defaultMemoryBytes = int64(512) * 1024 * 1024
-	defaultNanoCPUs    = int64(1_000_000_000) // 1.0 CPU
-	defaultPullTimeout = 5 * time.Minute
+	defaultPidsLimit      = int64(128)
+	defaultMemoryBytes    = int64(512) * 1024 * 1024
+	defaultNanoCPUs       = int64(1_000_000_000) // 1.0 CPU
+	defaultMaxOutputBytes = int64(10) * 1024 * 1024
+	defaultPullTimeout    = 5 * time.Minute
 	// defaultDockerUser is the unprivileged nobody:nogroup identity. It needs
 	// no passwd entry, so it works on any image.
 	defaultDockerUser = "65534:65534"
@@ -181,22 +190,23 @@ const (
 	defaultPATH = "/usr/local/bin:/usr/bin:/bin"
 )
 
-// DefaultPolicy returns a hardened, deny-by-default policy: no network, all
-// capabilities dropped, no-new-privileges, read-only rootfs, $HOME hidden,
-// private namespaces, resource limits, non-root, minimal environment. The
+// DefaultPolicy returns a hardened, deny-by-default policy: no network, $HOME
+// hidden, minimal environment, and (for Docker) all capabilities dropped,
+// no-new-privileges, read-only rootfs, resource limits and uid 65534. The
 // security switches are opt-outs, so the zero Policy is equally hardened.
 func DefaultPolicy() Policy {
 	return Policy{
-		Backend:      BackendAuto,
-		AllowNetwork: false,
-		PidsLimit:    defaultPidsLimit,
-		MemoryBytes:  defaultMemoryBytes,
-		NanoCPUs:     defaultNanoCPUs,
-		RunAsUID:     -1,
-		RunAsGID:     -1,
-		AllowedEnv:   append([]string(nil), defaultAllowedEnv...),
-		DockerImage:  defaultDockerImage,
-		PullTimeout:  defaultPullTimeout,
+		Backend:        BackendAuto,
+		AllowNetwork:   false,
+		PidsLimit:      defaultPidsLimit,
+		MemoryBytes:    defaultMemoryBytes,
+		NanoCPUs:       defaultNanoCPUs,
+		MaxOutputBytes: defaultMaxOutputBytes,
+		RunAsUID:       -1,
+		RunAsGID:       -1,
+		AllowedEnv:     append([]string(nil), defaultAllowedEnv...),
+		DockerImage:    defaultDockerImage,
+		PullTimeout:    defaultPullTimeout,
 	}
 }
 
@@ -216,6 +226,9 @@ func (p Policy) normalized() Policy {
 	}
 	if p.NanoCPUs == 0 {
 		p.NanoCPUs = d.NanoCPUs
+	}
+	if p.MaxOutputBytes == 0 {
+		p.MaxOutputBytes = d.MaxOutputBytes
 	}
 	if p.RunAsUID == 0 && p.RunAsGID == 0 {
 		// Treat the zero value as "unset" and default to current identity, so a

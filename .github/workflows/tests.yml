@@ -26,6 +26,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: projectdiscovery/actions/setup/go@v1
 
+      - name: Install bubblewrap
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
       - name: Test
         run: go test ./...
 

@@ -17,24 +17,37 @@ import (
 //   - --new-session detaches the controlling terminal (blocks TIOCSTI injection).
 //   - --clearenv drops the inherited environment; only the explicitly allowed
 //     variables are re-added with --setenv, so ambient secrets never leak in.
-//   - The host root is bind-mounted READ-ONLY so the interpreter and its shared
-//     libraries are reachable, then fresh /proc, /dev and a tmpfs /tmp are laid
-//     on top. Exactly one path — the workspace — is bound writable. The script
-//     file alone is bound read-only (its directory is usually the host temp
-//     dir, which must stay hidden behind the private /tmp).
-//   - $HOME, the other users' homes, root's home and /run (runtime sockets
-//     such as the Docker socket) are replaced by empty tmpfs mounts, then only
-//     the paths in the policy's ReadOnlyPaths allow list are bound back
-//     read-only (e.g. ~/.pyenv).
+//   - Only a minimal allowlist of system directories (/usr, /etc, /bin, /sbin,
+//     /lib*, /opt) is bind-mounted READ-ONLY so interpreters and shared
+//     libraries are reachable without exposing /home, /root, /run, /var, /srv,
+//     /mnt, or /media (where daemon sockets such as Docker, LXD, and Incus
+//     live). Fresh /proc, /dev and a tmpfs /tmp are laid on top. Exactly one
+//     path — the workspace — is bound writable. The script file alone is bound
+//     read-only (its directory is usually the host temp dir, which must stay
+//     hidden behind the private /tmp).
+//   - Paths in the policy's ReadOnlyPaths allowlist (e.g. ~/.pyenv) are bound
+//     read-only on top.
 //   - --cap-drop ALL removes every capability as defense in depth on top of the
 //     user namespace.
 //
 // Flag order matters: bwrap applies binds left-to-right and later binds win for
-// overlapping paths, so the read-only root is laid down before the writable
-// workspace re-binds over it.
+// overlapping paths, so the read-only system dirs are laid down before the
+// writable workspace re-binds over them.
 //
 // bwrap is a transparent wrapper: stdin/stdout/stderr and the child's exit code
 // pass straight through.
+var bwrapSystemDirs = []string{
+	"/usr",
+	"/etc",
+	"/bin",
+	"/sbin",
+	"/lib",
+	"/lib64",
+	"/lib32",
+	"/libx32",
+	"/opt",
+}
+
 func bwrapArgs(bin string, p Policy, workspace, scriptPath string, env map[string]string, argv []string) []string {
 	ws := canonicalPath(workspace)
 
@@ -52,34 +65,36 @@ func bwrapArgs(bin string, p Policy, workspace, scriptPath string, env map[strin
 		out = append(out, "--cap-drop", "ALL")
 	}
 
-	// Read-only host root first, then overlay pseudo-filesystems.
+	// Mount only the allowlisted system directories read-only, then overlay
+	// pseudo-filesystems. Because "/" is never mounted, /home, /root, /run,
+	// /var (including LXD/Incus sockets), /srv, /mnt and /media stay absent.
+	for _, dir := range bwrapSystemDirs {
+		out = append(out, "--ro-bind-try", dir, dir)
+	}
 	out = append(out,
-		"--ro-bind", "/", "/",
 		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/tmp",
 	)
 
-	// Hide $HOME, the other users' homes, root's home and the runtime socket
-	// dirs (/run: the Docker socket stays reachable through the read-only
-	// root otherwise, and an unshared network does not stop unix sockets)
-	// behind empty tmpfs mounts, so the payload can't read ~/.ssh, shell
-	// history or credentials, or drive a daemon. The explicit allow list
-	// (policy ReadOnlyPaths) is bound back read-only on top. Binds below
-	// (script, workspace, temp) come later, so they still win when they
-	// live in a hidden dir.
-	if roots := hiddenRoots(); len(roots) > 0 {
-		for _, root := range roots {
-			out = append(out, "--tmpfs", root)
+	if p.AllowNetwork {
+		// Keep DNS working when /etc/resolv.conf points into /run (systemd-resolved).
+		out = append(out, "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve")
+	}
+
+	// Bind explicit ReadOnlyPaths allowlist entries (expanding "~" against $HOME).
+	home := hiddenHome()
+	seenRO := map[string]bool{}
+	for _, ro := range p.ReadOnlyPaths {
+		if ro == "" {
+			continue
 		}
-		var extra []string
-		if p.AllowNetwork {
-			// Keep DNS working when /run is hidden (systemd-resolved stub).
-			extra = append(extra, "/run/systemd/resolve")
+		expanded := expandHome(ro, home)
+		if expanded == "" || seenRO[expanded] {
+			continue
 		}
-		for _, ro := range hiddenReadable(roots, p.ReadOnlyPaths, extra...) {
-			out = append(out, "--ro-bind-try", ro, ro)
-		}
+		seenRO[expanded] = true
+		out = append(out, "--ro-bind-try", expanded, expanded)
 	}
 
 	// Bind only the script file read-only, never its directory: the script

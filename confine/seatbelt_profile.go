@@ -37,6 +37,10 @@ func seatbeltProfile(p Policy, workspace, scriptPath string) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
 	b.WriteString("(allow default)\n")
+	// Block launchd job creation and AppleEvents so a payload cannot ask an
+	// unsandboxed system service to run commands on its behalf.
+	b.WriteString("(deny job-creation)\n")
+	b.WriteString("(deny appleevent-send)\n")
 
 	// The temp dirs are hidden too: they hold the files of other runs, such
 	// as other scans' work dirs and other payloads' scripts, and other apps'

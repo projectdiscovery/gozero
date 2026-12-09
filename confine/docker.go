@@ -1,11 +1,11 @@
 package confine
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -13,7 +13,6 @@ import (
 
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 	"github.com/projectdiscovery/gozero/types"
 )
@@ -90,39 +89,22 @@ func (c *dockerConfiner) Run(ctx context.Context, spec Spec) (*types.Result, err
 
 	wantStdin := spec.Stdin != nil
 	cfg := dockerContainerConfig(c.image, cmd, containerWorkDir, envMapToSlice(env), user, wantStdin)
+	cfg.Volumes = map[string]struct{}{containerSourceDir: {}}
 	hostCfg := dockerHostConfig(c.policy)
 
-	// Expose the source through a private read-only bind mount, never as shell
-	// text. CopyToContainer cannot reliably inject into a container whose rootfs
-	// is configured read-only, and making the rootfs writable for injection weakens
-	// the runtime posture. A bind of one temp dir keeps the rootfs read-only and
-	// gives the payload access to only this generated source file.
+	// Inject the source into an anonymous volume at containerSourceDir via
+	// CopyToContainer before start, never as shell text and never via a host
+	// bind mount (which breaks remote Docker daemons and depends on host umask
+	// and ACLs). Because the target is a volume, CopyToContainer works even
+	// with ReadonlyRootfs: true, and RemoveVolumes: true cleans it up on exit.
 	srcData := spec.ScriptData
 	if srcData == nil {
 		srcData = []byte{}
 	}
-	sourceDir, err := os.MkdirTemp("", "gozero-docker-src-*")
+	tarArchive, err := singleFileTar(scriptName, srcData, 0o555)
 	if err != nil {
-		return nil, fmt.Errorf("confine: create source dir: %w", err)
+		return nil, fmt.Errorf("confine: archive source: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(sourceDir) }()
-	// World-traversable dir and world-readable+executable script: the container
-	// runs as a non-root uid (65534 by default, or policy.RunAsUID) that differs from the
-	// host uid that owns these files, and MkdirTemp/WriteFile would otherwise
-	// create 0700/0600 files only the host owner can reach. The bind is mounted
-	// read-only, so widening the mode does not let the payload tamper with them.
-	if err := os.Chmod(sourceDir, 0o755); err != nil {
-		return nil, fmt.Errorf("confine: chmod source dir: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(sourceDir, scriptName), srcData, 0o555); err != nil {
-		return nil, fmt.Errorf("confine: write source: %w", err)
-	}
-	hostCfg.Mounts = append(hostCfg.Mounts, mount.Mount{
-		Type:     mount.TypeBind,
-		Source:   sourceDir,
-		Target:   containerSourceDir,
-		ReadOnly: true,
-	})
 
 	createResp, err := c.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: cfg, HostConfig: hostCfg})
 	if err != nil {
@@ -134,6 +116,13 @@ func (c *dockerConfiner) Run(ctx context.Context, spec Spec) (*types.Result, err
 		defer rmCancel()
 		_, _ = c.cli.ContainerRemove(rmCtx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	}()
+
+	if _, err := c.cli.CopyToContainer(ctx, id, client.CopyToContainerOptions{
+		DestinationPath: containerSourceDir,
+		Content:         tarArchive,
+	}); err != nil {
+		return nil, fmt.Errorf("confine: copy source into container: %w", err)
+	}
 
 	// Attach stdin (only) before start so the payload can read it. stdout/stderr
 	// are collected from the logs stream after exit, demultiplexed via stdcopy.
@@ -211,8 +200,8 @@ func dockerCommand(spec Spec, containerScript string) []string {
 }
 
 // collectLogs reads the container's multiplexed log stream and demultiplexes it
-// into the result's stdout/stderr buffers via stdcopy, so no 8-byte frame
-// headers leak into the output and nothing is truncated.
+// into the result's stdout/stderr buffers via stdcopy, capping each stream to
+// Policy.MaxOutputBytes so a noisy payload cannot exhaust host memory.
 func (c *dockerConfiner) collectLogs(ctx context.Context, id string, res *types.Result, debug bool) error {
 	logs, err := c.cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true})
 	if err != nil {
@@ -226,10 +215,61 @@ func (c *dockerConfiner) collectLogs(ctx context.Context, id string, res *types.
 		stdout = io.MultiWriter(&res.Stdout, res.DebugData)
 		stderr = io.MultiWriter(&res.Stderr, res.DebugData)
 	}
+	if c.policy.MaxOutputBytes > 0 {
+		stdout = &limitedWriter{w: stdout, limit: c.policy.MaxOutputBytes}
+		stderr = &limitedWriter{w: stderr, limit: c.policy.MaxOutputBytes}
+	}
 	if _, err := stdcopy.StdCopy(stdout, stderr, logs); err != nil && err != io.EOF {
 		return fmt.Errorf("confine: demux container logs: %w", err)
 	}
 	return nil
+}
+
+// limitedWriter writes up to limit bytes to w and silently discards the rest,
+// returning len(p), nil so stdcopy finishes draining without error.
+type limitedWriter struct {
+	w       io.Writer
+	limit   int64
+	written int64
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	rem := l.limit - l.written
+	if rem <= 0 {
+		return len(p), nil
+	}
+	chunk := p
+	if int64(len(chunk)) > rem {
+		chunk = chunk[:rem]
+	}
+	n, err := l.w.Write(chunk)
+	l.written += int64(n)
+	if err != nil {
+		return n, err
+	}
+	return len(p), nil
+}
+
+// singleFileTar builds an in-memory tar archive containing one regular file
+// with the given name, contents and permission bits.
+func singleFileTar(name string, data []byte, mode int64) (*bytes.Buffer, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	hdr := &tar.Header{
+		Name: name,
+		Mode: mode,
+		Size: int64(len(data)),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return nil, err
+	}
+	if _, err := tw.Write(data); err != nil {
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return &buf, nil
 }
 
 // ensureImage pulls the image if it is not already present locally, bounded by

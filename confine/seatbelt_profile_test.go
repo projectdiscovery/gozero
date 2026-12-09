@@ -17,6 +17,8 @@ func TestSeatbeltProfileConfinesWrites(t *testing.T) {
 
 	assert.Contains(t, profile, "(version 1)")
 	assert.Contains(t, profile, "(allow default)")
+	assert.Contains(t, profile, "(deny job-creation)")
+	assert.Contains(t, profile, "(deny appleevent-send)")
 	assert.Contains(t, profile, "(deny file-write* (with no-report))")
 	assert.Contains(t, profile, "(subpath "+sbplString(canonicalPath(ws))+")")
 	assert.Contains(t, profile, "(deny network*)", "network must be denied when not allowed")

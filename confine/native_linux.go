@@ -13,8 +13,14 @@ import (
 )
 
 // newNativeConfiner returns a bubblewrap confiner when bwrap is on PATH and
-// can build a sandbox here, else nil so New fails closed.
+// can build a sandbox here, else nil so New fails closed. Refuses to run when
+// the caller is root (euid 0), because bwrap maps the sandbox user back to the
+// calling uid and would let the payload read root-owned files.
 func newNativeConfiner(p Policy) Confiner {
+	if os.Geteuid() == 0 {
+		p.Logger.Debug("confine: bubblewrap unavailable", "reason", "refusing native confinement as root")
+		return nil
+	}
 	bin, err := exec.LookPath("bwrap")
 	if err != nil {
 		p.Logger.Debug("confine: bubblewrap unavailable", "reason", "bwrap not found on PATH")

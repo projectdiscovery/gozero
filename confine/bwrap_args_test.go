@@ -51,7 +51,10 @@ func TestBwrapArgsHardenedByDefault(t *testing.T) {
 		assert.Contains(t, got, flag, "missing hardening flag %s", flag)
 	}
 	assert.True(t, containsSeq(got, []string{"--cap-drop", "ALL"}), "must drop all capabilities")
-	assert.True(t, containsSeq(got, []string{"--ro-bind", "/", "/"}), "host root must be read-only")
+	assert.False(t, containsSeq(got, []string{"--ro-bind", "/", "/"}), "host root must not be bind-mounted")
+	for _, dir := range bwrapSystemDirs {
+		assert.True(t, containsSeq(got, []string{"--ro-bind-try", dir, dir}), "system dir %s must be allowlisted", dir)
+	}
 	assert.True(t, containsSeq(got, []string{"--proc", "/proc"}))
 	assert.True(t, containsSeq(got, []string{"--dev", "/dev"}))
 	assert.True(t, containsSeq(got, []string{"--tmpfs", "/tmp"}))
@@ -94,16 +97,14 @@ func TestBwrapArgsHidesHome(t *testing.T) {
 	ws := filepath.Join(ch, "ws")
 
 	p := DefaultPolicy()
-	p.ReadOnlyPaths = []string{"~/.pyenv", "/usr/local"}
+	p.ReadOnlyPaths = []string{"~/.pyenv", "/custom/tools"}
 	got := bwrapArgs("bwrap", p, ws, "", nil, []string{"sh"})
 
-	tmpfsIdx := indexOfSeq(got, []string{"--tmpfs", ch})
-	require.NotEqual(t, -1, tmpfsIdx, "home must be covered by a tmpfs")
-	assert.Greater(t, tmpfsIdx, indexOfSeq(got, []string{"--ro-bind", "/", "/"}), "tmpfs must come after the root bind")
-	roIdx := indexOfSeq(got, []string{"--ro-bind-try", pyenv, pyenv})
-	assert.Greater(t, roIdx, tmpfsIdx, "allow-listed home path is bound back read-only after the tmpfs")
-	assert.Greater(t, indexOfSeq(got, []string{"--bind", ws, ws}), tmpfsIdx, "workspace under home is bound after the tmpfs")
-	assert.False(t, containsSeq(got, []string{"--ro-bind-try", "/usr/local", "/usr/local"}), "paths outside home are not hidden and need no bind")
+	assert.False(t, containsSeq(got, []string{"--ro-bind", "/", "/"}), "host root must not be mounted")
+	assert.False(t, containsSeq(got, []string{"--ro-bind-try", ch, ch}), "home must not be mounted")
+	assert.True(t, containsSeq(got, []string{"--ro-bind-try", pyenv, pyenv}), "allow-listed home path is bound read-only")
+	assert.True(t, containsSeq(got, []string{"--ro-bind-try", "/custom/tools", "/custom/tools"}), "allow-listed custom path is bound read-only")
+	assert.True(t, containsSeq(got, []string{"--bind", ws, ws}), "workspace under home is bound writable")
 }
 
 func TestBwrapArgsNetworkToggle(t *testing.T) {
@@ -157,14 +158,16 @@ var _ = strings.Join
 func TestBwrapArgsHidesSystemDirs(t *testing.T) {
 	p := DefaultPolicy()
 	got := bwrapArgs("bwrap", p, t.TempDir(), "", nil, []string{"sh"})
-	for _, root := range hiddenRoots() {
-		assert.True(t, containsSeq(got, []string{"--tmpfs", root}), "%s must be covered by a tmpfs", root)
+	assert.False(t, containsSeq(got, []string{"--ro-bind", "/", "/"}))
+	for _, hidden := range []string{"/home", "/root", "/run", "/var", "/srv", "/mnt", "/media"} {
+		assert.False(t, containsSeq(got, []string{"--ro-bind-try", hidden, hidden}), "%s must not be mounted", hidden)
+		assert.False(t, containsSeq(got, []string{"--ro-bind", hidden, hidden}), "%s must not be mounted", hidden)
 	}
-	if runtime.GOOS == "linux" {
-		if run, err := filepath.EvalSymlinks("/run"); err == nil {
-			assert.True(t, containsSeq(got, []string{"--tmpfs", run}), "runtime sockets (Docker) must be hidden")
-		}
-	}
+	assert.False(t, containsSeq(got, []string{"--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"}), "DNS stub only bound when AllowNetwork is true")
+
+	p.AllowNetwork = true
+	gotNet := bwrapArgs("bwrap", p, t.TempDir(), "", nil, []string{"sh"})
+	assert.True(t, containsSeq(gotNet, []string{"--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"}))
 }
 
 func TestHiddenRootsDropsNested(t *testing.T) {

@@ -4,12 +4,16 @@ gozero: the wannabe zero dependency [language-here] runtime for Go developers
 
 ## Isolation
 
-Confinement is provided by the `confine` package. It is deny-by-default (no
-network, dropped capabilities, no-new-privileges, read-only root filesystem,
-hidden home directory, private namespaces, cpu/memory/pids limits, non-root
-user, minimal environment) and fail
-closed: when confinement is requested but the backend is unavailable, execution
-is refused instead of falling back to the host.
+Confinement is provided by the `confine` package. Every backend denies network
+access by default, keeps the host home directory out of reach, passes a minimal
+environment, and fails closed: when confinement is requested but the backend is
+unavailable, execution is refused instead of falling back to the host.
+Bubblewrap also uses private namespaces, drops all capabilities, sets
+no-new-privileges, and mounts only an allowlist of system directories read-only.
+Docker also drops all capabilities, sets no-new-privileges, mounts a read-only
+root filesystem, applies cpu/memory/pids limits, and runs as a non-root user.
+The native backends apply no resource limits, run the payload as the calling
+user, and refuse to run as root.
 
 Backends:
 
@@ -35,11 +39,11 @@ Every security switch in `confine.Policy` is an opt-out whose zero value is the 
 
 ### Home directory
 
-The native backends hide `$HOME` from the payload. Seatbelt denies reads under it, and bubblewrap mounts an empty tmpfs over it. The payload cannot read `~/.ssh`, shell history or credentials. The workspace and the script directory stay reachable.
+The native backends hide `$HOME` from the payload. Seatbelt denies reads under it, and bubblewrap mounts only an allowlist of system directories read-only (`/usr`, `/etc`, `/bin`, `/sbin`, `/lib*`, `/opt`), leaving `/home`, `/root`, `/run`, `/var`, `/srv`, `/mnt` and `/media` absent. The payload cannot read `~/.ssh`, shell history or credentials, or reach daemon sockets such as Docker, LXD or Incus. The workspace and the script file stay reachable.
 
-The native backends also hide the other users' homes and root's home (`/home` and `/root` on Linux, `/Users` and `/var/root` on macOS). On Linux they hide `/run` too: it holds daemon sockets such as the Docker socket, and an unshared network namespace does not block unix sockets. On macOS, the network deny blocks unix sockets.
+On macOS, Seatbelt also denies reads of other users' homes (`/Users`, `/var/root`) and blocks unix sockets when network is denied.
 
-Each native backend runs a probe once before use. If bubblewrap cannot create its namespaces (for example in an unprivileged container, or under Landlock, which forbids mounts), or if `sandbox-exec` cannot apply a profile, `New` returns `ErrConfinementUnavailable`.
+Each native backend runs a probe once before use and refuses to run when the caller is root (`euid 0`). If bubblewrap cannot create its namespaces (for example in an unprivileged container, or under Landlock, which forbids mounts), or if `sandbox-exec` cannot apply a profile, `New` returns `ErrConfinementUnavailable`.
 
 If the interpreter lives under `$HOME` (pyenv, nvm, a Homebrew prefix in the home directory), list it in `ReadOnlyPaths`. Each entry is exposed read-only. A leading `~` is expanded. Paths outside `$HOME` are already readable and need no entry.
 

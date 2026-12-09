@@ -1,6 +1,9 @@
 package confine
 
 import (
+	"archive/tar"
+	"bytes"
+	"io"
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
@@ -116,4 +119,43 @@ func TestDockerCommandShebang(t *testing.T) {
 
 	spec.DirectExec = false
 	assert.Equal(t, []string{"sh", "-e", "/gozero-src/script.sh", "hello", "two  words"}, dockerCommand(spec, script))
+}
+
+func TestSingleFileTar(t *testing.T) {
+	data := []byte("#!/bin/sh\necho hi\n")
+	buf, err := singleFileTar("script.sh", data, 0o555)
+	require.NoError(t, err)
+
+	tr := tar.NewReader(buf)
+	hdr, err := tr.Next()
+	require.NoError(t, err)
+	assert.Equal(t, "script.sh", hdr.Name)
+	assert.Equal(t, int64(0o555), hdr.Mode)
+	assert.Equal(t, int64(len(data)), hdr.Size)
+
+	got, err := io.ReadAll(tr)
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
+
+	_, err = tr.Next()
+	assert.ErrorIs(t, err, io.EOF)
+}
+
+func TestLimitedWriterCapsOutput(t *testing.T) {
+	var dst bytes.Buffer
+	lw := &limitedWriter{w: &dst, limit: 5}
+
+	n, err := lw.Write([]byte("abc"))
+	require.NoError(t, err)
+	assert.Equal(t, 3, n)
+
+	n, err = lw.Write([]byte("defgh"))
+	require.NoError(t, err)
+	assert.Equal(t, 5, n)
+
+	n, err = lw.Write([]byte("ijk"))
+	require.NoError(t, err)
+	assert.Equal(t, 3, n)
+
+	assert.Equal(t, "abcde", dst.String())
 }
