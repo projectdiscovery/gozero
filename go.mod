@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/moby/moby/api v1.54.2
 	github.com/moby/moby/client v0.4.1
-	github.com/projectdiscovery/utils v0.12.1
+	github.com/projectdiscovery/utils v0.12.2
 	github.com/stretchr/testify v1.12.1
 )
 
